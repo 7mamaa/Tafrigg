@@ -1,0 +1,313 @@
+name: build-apk
+on: { workflow_dispatch: {}, push: { branches: [main] } }
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sources, models, wordlist
+        run: |
+          git clone https://github.com/dkaraush/tinyasr e && git -C e checkout 4171b3adb0b5fbeb99864435910d21cc40057652
+          mkdir -p app/assets app/java/app/med app/lib/arm64-v8a app/obj app/dex
+          gunzip -c e/models/ar.tzf.gz > app/assets/ar.tzf
+          gunzip -c e/models/en-es-it-pt.tzf.gz > app/assets/en.tzf
+          gunzip -c e/models/silero_vad.onnx.gz > app/assets/vad.onnx
+          curl -fsSL https://raw.githubusercontent.com/glutanimate/wordlist-medicalterms-en/master/wordlist.txt -o app/assets/med.txt
+      - name: Write app
+        run: |
+          cat > app/jni.c <<'EOF'
+          #define _GNU_SOURCE
+          #include <jni.h>
+          #include <sched.h>
+          #include <stdio.h>
+          #include <stdint.h>
+          #include <string.h>
+          #include <time.h>
+          #include "tinyasr.h"
+          static int pin(void){int cap[64],n=0,max=0,big=0;for(;n<64;n++){char p[64];snprintf(p,sizeof p,"/sys/devices/system/cpu/cpu%d/cpu_capacity",n);FILE*f=fopen(p,"r");if(!f)break;if(fscanf(f,"%d",&cap[n])!=1)cap[n]=0;fclose(f);if(cap[n]>max)max=cap[n];}
+          cpu_set_t s;CPU_ZERO(&s);for(int i=0;i<n;i++)if(max&&cap[i]*10>=max*9){CPU_SET(i,&s);big++;}if(big)sched_setaffinity(0,sizeof s,&s);return big;}
+          JNIEXPORT jlong JNICALL Java_app_med_Job_load(JNIEnv*e,jclass c,jbyteArray a,jbyteArray v,jint th){
+            char err[256];jbyte*pa=(*e)->GetByteArrayElements(e,a,0),*pv=(*e)->GetByteArrayElements(e,v,0);
+            tinyasr_models*m=tinyasr_load((uint8_t*)pa,(*e)->GetArrayLength(e,a),(uint8_t*)pv,(*e)->GetArrayLength(e,v),err,sizeof err);
+            (*e)->ReleaseByteArrayElements(e,a,pa,JNI_ABORT);(*e)->ReleaseByteArrayElements(e,v,pv,JNI_ABORT);
+            int big=pin();if(m)tinyasr_set_threads(m,big>0&&th>big?big:th);return (jlong)(intptr_t)m;}
+          JNIEXPORT jbyteArray JNICALL Java_app_med_Job_run(JNIEnv*e,jclass c,jlong h,jfloatArray x,jstring lang){
+            const char*l=(*e)->GetStringUTFChars(e,lang,0);jfloat*p=(*e)->GetFloatArrayElements(e,x,0);
+            tinyasr_file*f=tinyasr_file_new((tinyasr_models*)(intptr_t)h,p,(*e)->GetArrayLength(e,x),l,1);
+            (*e)->ReleaseFloatArrayElements(e,x,p,JNI_ABORT);(*e)->ReleaseStringUTFChars(e,lang,l);
+            static char out[1<<20];size_t n=0;const char*r;out[0]=0;
+            while(f&&(r=tinyasr_file_next(f))&&n<sizeof out-1){int k=snprintf(out+n,sizeof out-n,"%s\n",r);n+=k;}
+            if(f)tinyasr_file_free(f);if(n>sizeof out-1)n=sizeof out-1;
+            jbyteArray b=(*e)->NewByteArray(e,n);(*e)->SetByteArrayRegion(e,b,0,n,(jbyte*)out);return b;}
+          static double now(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+t.tv_nsec*1e-9;}
+          static jbyteArray bytes(JNIEnv*e,const char*s){jsize n=s?strlen(s):0;jbyteArray b=(*e)->NewByteArray(e,n);if(n)(*e)->SetByteArrayRegion(e,b,0,n,(const jbyte*)s);return b;}
+          JNIEXPORT jlong JNICALL Java_app_med_Job_open(JNIEnv*e,jclass c,jlong h,jint low){return (jlong)(intptr_t)tinyasr_session_new((tinyasr_models*)(intptr_t)h,"ar-EG","ar-EG",now,1,low);}
+          JNIEXPORT jbyteArray JNICALL Java_app_med_Job_push(JNIEnv*e,jclass c,jlong s,jfloatArray x){
+            jfloat*p=(*e)->GetFloatArrayElements(e,x,0);const char*r=tinyasr_session_push((tinyasr_session*)(intptr_t)s,p,(*e)->GetArrayLength(e,x));
+            (*e)->ReleaseFloatArrayElements(e,x,p,JNI_ABORT);return bytes(e,r);}
+          JNIEXPORT void JNICALL Java_app_med_Job_close(JNIEnv*e,jclass c,jlong s){tinyasr_session_free((tinyasr_session*)(intptr_t)s);}
+          JNIEXPORT void JNICALL Java_app_med_Job_free(JNIEnv*e,jclass c,jlong h){tinyasr_free((tinyasr_models*)(intptr_t)h);}
+          EOF
+          cat > app/java/app/med/Main.java <<'EOF'
+          package app.med;
+          import android.app.*; import android.content.*; import android.os.*; import android.widget.*;
+          public class Main extends Activity {
+            TextView t; Handler h=new Handler();
+            Runnable tick=new Runnable(){public void run(){t.setText(Job.status+(Job.live.isEmpty()?"":"\n\n"+Job.live));h.postDelayed(this,1000);}};
+            protected void onCreate(Bundle b){super.onCreate(b);
+              LinearLayout l=new LinearLayout(this);l.setOrientation(1);l.setPadding(40,120,40,40);
+              t=new TextView(this);t.setTextSize(18);
+              add(l,"تسجيل بس (أوفر)",v->go("rec",null));
+              add(l,"تسجيل بتفريغ لايف",v->go("live",null));
+              add(l,"وقّف وفرّغ",v->go("stop",null));
+              add(l,"الإعدادات",v->startActivity(new Intent(this,Settings.class)));
+              add(l,"فرّغ ملف صوتي",v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1));
+              l.addView(t);ScrollView sv=new ScrollView(this);sv.addView(l);setContentView(sv);
+              requestPermissions(new String[]{"android.permission.RECORD_AUDIO","android.permission.POST_NOTIFICATIONS"},2);}
+            void add(LinearLayout l,String s,android.view.View.OnClickListener c){Button x=new Button(this);x.setText(s);x.setOnClickListener(c);l.addView(x);}
+            void go(String a,android.net.Uri u){
+              if(a.equals("stop")){Job.recording=false;return;}
+              if(Job.busy)return;
+              if((a.equals("rec")||a.equals("live"))&&checkSelfPermission("android.permission.RECORD_AUDIO")!=0)return;
+              startForegroundService(new Intent(this,Job.class).setAction(a).setData(u));}
+            protected void onActivityResult(int q,int r,Intent d){if(r!=RESULT_OK||d==null)return;
+              go("file",d.getData());}
+            protected void onResume(){super.onResume();tick.run();}
+            protected void onPause(){super.onPause();h.removeCallbacks(tick);}
+          }
+          EOF
+          cat > app/java/app/med/Settings.java <<'EOF'
+          package app.med;
+          import android.app.*; import android.content.*; import android.os.*; import android.widget.*; import java.io.*;
+          public class Settings extends Activity {
+            LinearLayout l; TextView state; final String[] files={"ar.tzf","en.tzf","med.txt"},names={"النموذج العربي","النموذج الإنجليزي","قايمة المصطلحات"};
+            protected void onCreate(Bundle b){super.onCreate(b);
+              l=new LinearLayout(this);l.setOrientation(1);l.setPadding(40,100,40,60);
+              choice("سرعة التفريغ","speed",1,"هادي (سخونة أقل)","متوازن (مناسب لأغلب الناس)","أسرع (بيسخّن أكتر)");
+              choice("تصحيح الكلام اللايف","live",0,"موفّر للبطارية","تصحيح أسرع (بطارية أكتر)");
+              choice("المصطلحات الإنجليزي","mix",0,"اكتبها بالإنجليزي","عربي بس (أسرع)");
+              choice("تبديل الكلمات","strict",1,"حذر: تبديل أقل وغلط أقل","متوازن","جريء: تبديل أكتر وغلط أكتر");
+              choice("الملف الصوتي اللي تختاره","wav",0,"احفظ منه نسخة","ما تحفظش نسخة");
+              state=new TextView(this);state.setTextSize(16);l.addView(state);
+              for(int i=0;i<3;i++){final int q=i;Button x=new Button(this);x.setText("استيراد "+names[i]);
+                x.setOnClickListener(v->{if(!Job.busy)startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),q);});l.addView(x);}
+              ScrollView s=new ScrollView(this);s.addView(l);setContentView(s);show("");}
+            void choice(String title,String key,int def,String... opts){
+              TextView t=new TextView(this);t.setText(title);t.setTextSize(19);t.setPadding(0,30,0,0);l.addView(t);
+              SharedPreferences p=getSharedPreferences("s",0);RadioGroup g=new RadioGroup(this);
+              for(int i=0;i<opts.length;i++){RadioButton r=new RadioButton(this);r.setText(opts[i]);r.setId(100+i);g.addView(r);}
+              g.check(100+p.getInt(key,def));g.setOnCheckedChangeListener((x,id)->p.edit().putInt(key,id-100).apply());l.addView(g);}
+            void show(String msg){String s=msg+"\n";
+              for(int i=0;i<3;i++){boolean in=new File(getFilesDir(),files[i]).exists();boolean built=false;
+                try{getAssets().open(files[i]).close();built=true;}catch(IOException e){}
+                s+=names[i]+": "+(in?"مستورد":built?"جوه التطبيق":"ناقص، لازم تستورده")+"\n";}
+              state.setText(s);}
+            protected void onActivityResult(int q,int r,Intent d){
+              if(r!=RESULT_OK||d==null||Job.busy)return;
+              android.net.Uri u=d.getData();Job.busy=true;show("بستورد… استنى");
+              new Thread(()->{File tmp=new File(getFilesDir(),files[q]+".tmp");String msg="تم الاستيراد";
+                try{BufferedInputStream in=new BufferedInputStream(getContentResolver().openInputStream(u));
+                  in.mark(4);int a=in.read(),b=in.read();in.reset();
+                  try(InputStream src=a==0x1f&&b==0x8b?new java.util.zip.GZIPInputStream(in):in;OutputStream o=new FileOutputStream(tmp)){
+                    byte[] buf=new byte[65536];boolean first=true;
+                    for(int k;(k=src.read(buf))>0;){if(first&&q<2&&(buf[0]!='T'||buf[1]!='Z'||buf[2]!='F'))throw new Exception("ده مش ملف نموذج");first=false;o.write(buf,0,k);}}
+                  if(!tmp.renameTo(new File(getFilesDir(),files[q])))throw new Exception("الحفظ فشل");
+                }catch(Exception e){tmp.delete();msg="الاستيراد فشل: "+e.getMessage();}
+                finally{Job.busy=false;}
+                final String m=msg;runOnUiThread(()->show(m));}).start();}
+          }
+          EOF
+          cat > app/java/app/med/Job.java <<'EOF'
+          package app.med;
+          import android.app.*; import android.content.*; import android.os.*; import android.media.*; import android.net.Uri;
+          import android.provider.MediaStore; import java.io.*; import java.nio.*; import java.util.*; import org.json.*;
+          public class Job extends Service {
+            static volatile boolean recording,busy; static volatile String status="جاهز";
+            static native long open(long m,int low); static native byte[] push(long s,float[] x); static native void close(long s);
+            static volatile String live="";
+            final java.util.concurrent.LinkedBlockingQueue<float[]> queue=new java.util.concurrent.LinkedBlockingQueue<>();
+            void listen(){
+              long m=0,s=0;
+              try{m=load(asset("ar.tzf"),asset("vad.onnx"),opt("speed",1)+1);if(m==0)throw new Exception("model");s=open(m,opt("live",0)==0?1:0);
+                StringBuilder done=new StringBuilder();String part="";
+                while(recording){
+                  float[] x=queue.poll(300,java.util.concurrent.TimeUnit.MILLISECONDS);if(x==null)continue;
+                  JSONArray ev=new JSONArray(new String(push(s,x),"UTF-8"));
+                  for(int i=0;i<ev.length();i++){JSONObject o=ev.getJSONObject(i);String type=o.getString("type");
+                    if(type.equals("commit")){done.append(words(o.getJSONArray("words")));part="";}
+                    else if(type.equals("replace")){done.setLength(0);done.append(words(o.getJSONArray("words")));part="";}
+                    else if(type.equals("partial"))part=words(o.getJSONArray("open"))+words(o.getJSONArray("tail"));}
+                  String all=done+part;live=all.substring(Math.max(0,all.length()-700))+(queue.size()>25?"\n(التفريغ متأخر، التسجيل شغال عادي)":"");
+                }
+              }catch(Exception e){live="اللايف وقف: "+e.getMessage()+" (التسجيل مستمر)";}
+              finally{if(s!=0)close(s);if(m!=0)free(m);queue.clear();}}
+            static String words(JSONArray a)throws JSONException{String r="";for(int i=0;i<a.length();i++)r+=a.getJSONObject(i).getString("text")+" ";return r;}
+            static native long load(byte[] a,byte[] v,int threads);
+            int opt(String k,int d){return getSharedPreferences("s",0).getInt(k,d);} static native byte[] run(long h,float[] x,String lang); static native void free(long h);
+            static{System.loadLibrary("med");}
+            public IBinder onBind(Intent i){return null;}
+            public int onStartCommand(Intent i,int f,int id){
+              if(i==null||busy)return START_NOT_STICKY;busy=true;
+              boolean isLive="live".equals(i.getAction()),rec=isLive||"rec".equals(i.getAction());live="";queue.clear();
+              ((NotificationManager)getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(new NotificationChannel("m","تفريغ",NotificationManager.IMPORTANCE_LOW));
+              Notification n=new Notification.Builder(this,"m").setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentTitle("تفريغ طبي شغال")
+                .setContentIntent(PendingIntent.getActivity(this,0,new Intent(this,Main.class),PendingIntent.FLAG_IMMUTABLE)).build();
+              startForeground(1,n,rec?128:1); // microphone : dataSync
+              new Thread(()->{
+                PowerManager.WakeLock w=((PowerManager)getSystemService(POWER_SERVICE)).newWakeLock(1,"med:w");w.acquire();
+                try{
+                  String name="lec-"+System.currentTimeMillis();
+                  File pcm=new File(getFilesDir(),name+".pcm");
+                  Thread listener=null;
+                  if(rec){recording=true;if(isLive){listener=new Thread(this::listen);listener.start();}
+                    try{record(pcm,isLive);}finally{recording=false;if(listener!=null)listener.join();}
+                  }else decode(i.getData(),pcm);
+                  if(rec||opt("wav",0)==0)saveWav(name,pcm);
+                  transcribe(name,pcm);
+                  pcm.delete();status="خلصت: Download/TafreeghMed/"+name;
+                }catch(Throwable e){status="خطأ: "+e;}
+                finally{recording=false;busy=false;w.release();stopForeground(true);stopSelf();}
+              }).start();
+              return START_NOT_STICKY;}
+            void record(File out,boolean isLive)throws Exception{
+              AudioRecord a=new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,16000,16,2,64000);
+              try(OutputStream o=new FileOutputStream(out)){byte[] b=new byte[6400];a.startRecording();long total=0;
+                while(recording){int k=a.read(b,0,b.length);if(k<0)break;o.write(b,0,k);total+=k;
+                  if(isLive&&queue.size()<300){float[] x=new float[k/2];for(int j=0;j<x.length;j++)x[j]=(short)((b[2*j]&255)|(b[2*j+1]<<8))/32768f;queue.offer(x);}status="بسجّل: "+total/32000+" ثانية";}
+              }finally{a.release();}}
+            void decode(Uri u,File out)throws Exception{
+              status="بجهّز الملف…";
+              MediaExtractor x=new MediaExtractor();x.setDataSource(this,u,null);
+              int t=0;while(!x.getTrackFormat(t).getString("mime").startsWith("audio/"))t++;
+              x.selectTrack(t);MediaFormat f=x.getTrackFormat(t);
+              MediaCodec c=MediaCodec.createDecoderByType(f.getString("mime"));c.configure(f,null,null,0);c.start();
+              int rate=f.getInteger("sample-rate"),ch=f.getInteger("channel-count");double pos=0;boolean eof=false;
+              MediaCodec.BufferInfo bi=new MediaCodec.BufferInfo();
+              try(OutputStream o=new BufferedOutputStream(new FileOutputStream(out))){
+                while(true){
+                  if(!eof){int in=c.dequeueInputBuffer(10000);if(in>=0){int k=x.readSampleData(c.getInputBuffer(in),0);eof=k<0;
+                    c.queueInputBuffer(in,0,Math.max(k,0),eof?0:x.getSampleTime(),eof?4:0);x.advance();}}
+                  int oi=c.dequeueOutputBuffer(bi,10000);
+                  if(oi==-2){rate=c.getOutputFormat().getInteger("sample-rate");ch=c.getOutputFormat().getInteger("channel-count");}
+                  if(oi<0)continue;
+                  ByteBuffer ob=c.getOutputBuffer(oi);ob.position(bi.offset);ob.limit(bi.offset+bi.size);
+                  ShortBuffer s=ob.slice().order(ByteOrder.nativeOrder()).asShortBuffer();int frames=s.remaining()/ch;
+                  double step=rate/16000.0;
+                  for(;pos<frames;pos+=step){int v=0;for(int j=0;j<ch;j++)v+=s.get((int)pos*ch+j);v/=ch;o.write(v);o.write(v>>8);}
+                  pos-=frames;c.releaseOutputBuffer(oi,false);
+                  if((bi.flags&4)!=0)break;}
+              }finally{c.release();x.release();}}
+            OutputStream create(String dir,String file,String mime)throws Exception{
+              ContentValues v=new ContentValues();v.put("_display_name",file);v.put("mime_type",mime);v.put("relative_path","Download/TafreeghMed/"+dir);
+              return getContentResolver().openOutputStream(getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,v));}
+            void saveWav(String name,File pcm)throws Exception{
+              int n=(int)pcm.length();ByteBuffer h=ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+              h.put("RIFF".getBytes()).putInt(36+n).put("WAVEfmt ".getBytes()).putInt(16).putShort((short)1).putShort((short)1).putInt(16000).putInt(32000).putShort((short)2).putShort((short)16).put("data".getBytes()).putInt(n);
+              try(OutputStream o=create(name,"recording.wav","audio/wav");InputStream in=new FileInputStream(pcm)){o.write(h.array());byte[] b=new byte[65536];for(int k;(k=in.read(b))>0;)o.write(b,0,k);}}
+            byte[] asset(String n)throws Exception{File f=new File(getFilesDir(),n);try(InputStream in=f.exists()?new FileInputStream(f):getAssets().open(n)){ByteArrayOutputStream o=new ByteArrayOutputStream();byte[] b=new byte[65536];for(int k;(k=in.read(b))>0;)o.write(b,0,k);return o.toByteArray();}catch(FileNotFoundException e){throw new Exception("استورد الملف الأول: "+n);}}
+            List<Word> pass(File pcm,String model,String lang,String label)throws Exception{
+              long m=load(asset(model),asset("vad.onnx"),opt("speed",1)+1);if(m==0)throw new Exception("model "+model);
+              List<Word> words=new ArrayList<>();
+              try(RandomAccessFile r=new RandomAccessFile(pcm,"r")){
+                long total=r.length()/2,at=0;
+                while(at<total){
+                  int n=(int)Math.min(total-at,960000);byte[] b=new byte[n*2];r.seek(at*2);r.readFully(b);
+                  float[] x=new float[n];for(int j=0;j<n;j++)x[j]=(short)((b[2*j]&255)|(b[2*j+1]<<8))/32768f;
+                  if(at+n<total){double best=1e18;int cut=n;for(int s=n-80000;s+3200<=n;s+=1600){double en=0;for(int j=s;j<s+3200;j++)en+=x[j]*x[j];if(en<best){best=en;cut=s+1600;}}n=cut;x=Arrays.copyOf(x,n);}
+                  for(String line:new String(run(m,x,lang),"UTF-8").split("\n")){if(line.isEmpty())continue;JSONArray a=new JSONArray(line);
+                    for(int j=0;j<a.length();j++){JSONObject o=a.getJSONObject(j);words.add(new Word(o.getString("text"),at/16000.0+o.getDouble("start"),at/16000.0+o.getDouble("end")));}}
+                  at+=n;status=label+" "+(100*at/total)+"%";
+                  PowerManager p=(PowerManager)getSystemService(POWER_SERVICE);
+                  while(p.getCurrentThermalStatus()>=2){status="مستني الموبايل يبرد…";Thread.sleep(15000);}
+                }
+              }finally{free(m);}
+              return words;}
+            void text(String dir,String file,String s)throws Exception{try(OutputStream o=create(dir,file,"text/plain")){o.write(s.getBytes("UTF-8"));}}
+            void transcribe(String name,File pcm)throws Exception{
+              List<Word> ar=pass(pcm,"ar.tzf","ar-EG","النموذج العربي");
+              text(name,"1-arabic.txt",Merge.join(ar));
+              if(opt("mix",0)==1){text(name,"4-final.txt",Merge.join(ar));return;}
+              List<Word> en=pass(pcm,"en.tzf","en","النموذج الإنجليزي");
+              text(name,"2-english.txt",Merge.join(en));
+              Set<String> med=new HashSet<>();for(String s:new String(asset("med.txt"),"UTF-8").split("\\r?\\n"))med.add(s.trim().toLowerCase(Locale.ROOT));
+              StringBuilder log=new StringBuilder();Merge.limit=new double[]{0.65,0.55,0.45}[opt("strict",1)];List<Word> out=Merge.merge(ar,en,med,log);
+              text(name,"3-changes.txt",log.toString());text(name,"4-final.txt",Merge.join(out));}
+          }
+          EOF
+          cat > app/java/app/med/Word.java <<'EOF'
+          package app.med;
+          public class Word{String text;final double start,end;Word(String t,double s,double e){text=t;start=s;end=e;}}
+          EOF
+          cat > app/java/app/med/Merge.java <<'EOF'
+          package app.med;
+          import java.util.*;
+          public class Merge{
+            static double limit=0.55;
+            static String join(List<Word> w){StringBuilder s=new StringBuilder();for(Word x:w)if(!x.text.isEmpty())s.append(x.text).append(' ');return s.toString().trim();}
+            static String skel(String s){
+              String ar="بتثجحخدذرزسشصضطظفقكلمنهغپ",la="btsghkdzrzsssdtzfkklmnhgb";StringBuilder o=new StringBuilder();
+              for(char c:s.toLowerCase(Locale.ROOT).toCharArray()){int i=ar.indexOf(c);if(i>=0)c=la.charAt(i);
+                else if(c=='p')c='b';else if(c=='v')c='f';else if(c=='c'||c=='q')c='k';else if(c=='j')c='g';
+                if(c>='a'&&c<='z'&&"aeiouwy".indexOf(c)<0&&(o.length()==0||o.charAt(o.length()-1)!=c))o.append(c);}
+              return o.toString();}
+            static double sim(String a,String b){int[][] d=new int[a.length()+1][b.length()+1];
+              for(int i=1;i<=a.length();i++)for(int j=1;j<=b.length();j++)d[i][j]=a.charAt(i-1)==b.charAt(j-1)?d[i-1][j-1]+1:Math.max(d[i-1][j],d[i][j-1]);
+              return 2.0*d[a.length()][b.length()]/Math.max(1,a.length()+b.length());}
+            static List<Word> merge(List<Word> ar,List<Word> en,Set<String> med,StringBuilder log){
+              List<Word> out=new ArrayList<>();for(Word a:ar)out.add(new Word(a.text,a.start,a.end));
+              boolean[] used=new boolean[ar.size()];int from=0;
+              for(Word e:en){
+                String k=e.text.toLowerCase(Locale.ROOT).replaceAll("[^a-z]","");
+                if(k.length()<5||!med.contains(k))continue;
+                while(from<ar.size()&&ar.get(from).end<e.start-1)from++;
+                int bi=-1,bj=-1;double best=limit;
+                for(int i=from;i<ar.size()&&ar.get(i).start<e.end+0.2;i++){String s="";
+                  for(int j=i;j<ar.size()&&j<i+3;j++){Word a=ar.get(j);double mid=(a.start+a.end)/2;
+                    if(used[j]||mid<e.start-0.2||mid>e.end+0.2)break;
+                    s+=a.text;double v=sim(skel(s),skel(k));if(v>best){best=v;bi=i;bj=j;}}}
+                if(bi<0)continue;
+                StringBuilder old=new StringBuilder();for(int j=bi;j<=bj;j++){old.append(ar.get(j).text).append(' ');out.get(j).text="";used[j]=true;}
+                out.get(bi).text=k;
+                log.append(String.format(Locale.ROOT,"%d:%02d  %s <- %s\n",(int)e.start/60,(int)e.start%60,k,old.toString().trim()));
+              }
+              return out;}
+          }
+          EOF
+          cat > app/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.med" android:versionCode="1" android:versionName="1">
+          <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34"/>
+          <uses-permission android:name="android.permission.RECORD_AUDIO"/><uses-permission android:name="android.permission.WAKE_LOCK"/>
+          <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+          <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+          <application android:label="تفريغ طبي" android:extractNativeLibs="true" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+          <activity android:name=".Main" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+          <activity android:name=".Settings"/>
+          <service android:name=".Job" android:foregroundServiceType="microphone|dataSync"/>
+          </application></manifest>
+          EOF
+      - name: Native library
+        run: |
+          rustup target add aarch64-linux-android
+          TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TC/aarch64-linux-android29-clang
+          (cd e && cargo build --release --features c-api --target aarch64-linux-android)
+          $TC/aarch64-linux-android29-clang -O2 -shared -fPIC -Ie/include app/jni.c e/target/aarch64-linux-android/release/libtinyasr.a -lm -llog -ldl -Wl,-z,max-page-size=16384 -o app/lib/arm64-v8a/libmed.so
+      - uses: actions/cache@v4
+        with: { path: key.jks, key: signing-key }
+      - name: Package APK
+        run: |
+          BT=$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)
+          J=$ANDROID_HOME/platforms/android-34/android.jar
+          javac --release 11 -encoding utf-8 -cp $J -d app/obj app/java/app/med/*.java
+          $BT/d8 --min-api 29 --lib $J --output app/dex $(find app/obj -name '*.class')
+          $BT/aapt2 link -I $J --manifest app/AndroidManifest.xml -A app/assets -o u.apk
+          cp app/dex/classes.dex app/ && (cd app && zip -qr ../u.apk classes.dex lib)
+          $BT/zipalign -f 4 u.apk a.apk
+          [ -f key.jks ] || keytool -genkeypair -keystore key.jks -storepass android -keypass android -alias k -keyalg RSA -validity 10000 -dname CN=med
+          $BT/apksigner sign --ks key.jks --ks-pass pass:android --out tafreegh-full.apk a.apk
+          rm app/assets/ar.tzf app/assets/en.tzf app/assets/med.txt
+          $BT/aapt2 link -I $J --manifest app/AndroidManifest.xml -A app/assets -o u2.apk
+          (cd app && zip -qr ../u2.apk classes.dex lib)
+          $BT/zipalign -f 4 u2.apk a2.apk
+          $BT/apksigner sign --ks key.jks --ks-pass pass:android --out tafreegh-lite.apk a2.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: apks, path: "tafreegh-*.apk" }
