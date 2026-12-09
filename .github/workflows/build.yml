@@ -49,43 +49,73 @@ jobs:
           EOF
           cat > app/java/app/med/Main.java <<'EOF'
           package app.med;
-          import android.app.*; import android.content.*; import android.os.*; import android.widget.*; import java.util.*;
+          import android.app.*; import android.content.*; import android.os.*; import android.widget.*; import android.view.*; import java.util.*;
+          import android.graphics.drawable.GradientDrawable;
           public class Main extends Activity {
-            TextView t; Handler h=new Handler();
-            Runnable tick=new Runnable(){public void run(){t.setText(Job.status+(Job.live.isEmpty()?"":"\n\n"+Job.live));h.postDelayed(this,1000);}};
+            static final int MAIN=0xFF0B7A75,RED=0xFFC0392B,SOFT=0x33808080;
+            TextView status,live; ProgressBar bar; Button rec,liveRec,file,stop,pause,cancel,resume,copy; LinearLayout menu; View shade;
+            final Handler h=new Handler();
+            final Runnable tick=new Runnable(){public void run(){refresh();h.postDelayed(this,700);}};
             protected void onCreate(Bundle b){super.onCreate(b);
-              LinearLayout l=new LinearLayout(this);l.setOrientation(1);l.setPadding(40,120,40,40);
-              t=new TextView(this);t.setTextSize(18);
-              add(l,"تسجيل بس (أوفر)",v->go("rec",null));
-              add(l,"تسجيل بتفريغ لايف",v->go("live",null));
-              add(l,"وقّف وفرّغ",v->go("stop",null));
-              add(l,"إيقاف مؤقت / استكمال",v->{if(Job.recording)Job.paused=!Job.paused;});
-              add(l,"قاموسي الشخصي",v->{EditText e=new EditText(this);e.setHint("بايوبسي=biopsy");e.setText(Dict.read(this));
-                new AlertDialog.Builder(this).setTitle("كل سطر: الغلط=الصح").setView(e).setPositiveButton("حفظ",(d,w)->Dict.write(this,e.getText().toString())).setNegativeButton("إلغاء",null).show();});
-              add(l,"الزرار العايم (تفعيل)",v->startActivity(new Intent("android.settings.ACCESSIBILITY_SETTINGS")));
-              add(l,"كمّل الناقص",v->go("resume",null));
-              add(l,"إلغاء التفريغ",v->{if(!Job.recording)Job.cancel=true;});
-              add(l,"ملفاتي",v->startActivity(new Intent(this,Files.class)));
-              add(l,"انسخ نص اللايف",v->copy(Job.full));
-              add(l,"انسخ تقرير الأخطاء",v->{try{copy(new String(java.nio.file.Files.readAllBytes(new java.io.File(getFilesDir(),"log.txt").toPath()),"UTF-8"));}catch(Exception e){Toast.makeText(this,"مفيش أخطاء متسجلة",0).show();}});
-              add(l,"الإعدادات",v->startActivity(new Intent(this,Settings.class)));
-              add(l,"فرّغ ملف صوتي",v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true),1));
-              l.addView(t);ScrollView sv=new ScrollView(this);sv.addView(l);setContentView(sv);
+              FrameLayout root=new FrameLayout(this);root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);root.setFitsSystemWindows(true);
+              LinearLayout l=column();l.setPadding(40,30,40,30);
+              LinearLayout top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);
+              TextView title=new TextView(this);title.setText("تفريغ طبي");title.setTextSize(24);top.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+              top.addView(button("☰",SOFT,v->menu(true)),new LinearLayout.LayoutParams(150,-2));l.addView(top);
+              status=new TextView(this);status.setTextSize(16);status.setPadding(0,30,0,10);l.addView(status);
+              bar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);l.addView(bar,new LinearLayout.LayoutParams(-1,-2));
+              live=new TextView(this);live.setTextSize(19);live.setTextIsSelectable(true);live.setPadding(10,20,10,20);
+              ScrollView sc=new ScrollView(this);sc.addView(live);l.addView(sc,new LinearLayout.LayoutParams(-1,0,1));
+              copy=add(l,"انسخ النص",SOFT,v->copy(Job.full));
+              resume=add(l,"كمّل التفريغ الناقص",SOFT,v->go("resume"));
+              pause=add(l,"إيقاف مؤقت",SOFT,v->Job.paused=!Job.paused);
+              stop=add(l,"وقّف وفرّغ",RED,v->Job.recording=false);
+              cancel=add(l,"إلغاء التفريغ",RED,v->Job.cancel=true);
+              rec=add(l,"🎙  سجّل المحاضرة",MAIN,v->go("rec"));rec.setTextSize(22);rec.setMinHeight(190);
+              liveRec=add(l,"سجّل وشوف الكلام لايف",SOFT,v->go("live"));
+              file=add(l,"فرّغ ملفات صوتية",SOFT,v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true),1));
+              root.addView(l);
+              shade=new View(this);shade.setBackgroundColor(0x99000000);shade.setOnClickListener(v->menu(false));root.addView(shade);
+              menu=column();menu.setPadding(30,60,30,30);
+              android.util.TypedValue tv=new android.util.TypedValue();getTheme().resolveAttribute(android.R.attr.colorBackground,tv,true);menu.setBackgroundColor(tv.data);menu.setClickable(true);
+              item("📁  ملفاتي",v->startActivity(new Intent(this,Files.class)));
+              item("📖  قاموسي الشخصي",v->dictionary());
+              item("⚙️  الإعدادات",v->startActivity(new Intent(this,Settings.class)));
+              item("🎙  تفعيل الزرار العايم",v->startActivity(new Intent("android.settings.ACCESSIBILITY_SETTINGS")));
+              item("🔋  إعدادات البطارية",v->startActivity(new Intent("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS")));
+              item("🐞  انسخ تقرير الأخطاء",v->{try{copy(new String(java.nio.file.Files.readAllBytes(new java.io.File(getFilesDir(),"log.txt").toPath()),"UTF-8"));}catch(Exception e){toast("مفيش أخطاء متسجلة");}});
+              root.addView(menu,new FrameLayout.LayoutParams(getResources().getDisplayMetrics().widthPixels*3/4,-1,Gravity.START));
+              setContentView(root);menu(false);
               requestPermissions(new String[]{"android.permission.RECORD_AUDIO","android.permission.POST_NOTIFICATIONS"},2);}
-            void copy(String s){((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("t",s));Toast.makeText(this,"اتنسخ",0).show();}
-            void add(LinearLayout l,String s,android.view.View.OnClickListener c){Button x=new Button(this);x.setText(s);x.setOnClickListener(c);l.addView(x);}
-            void go(String a,android.net.Uri u){
-              if(a.equals("stop")){Job.recording=false;return;}
+            LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
+            Button button(String s,int color,View.OnClickListener c){Button x=new Button(this);x.setText(s);x.setTextSize(17);x.setAllCaps(false);x.setStateListAnimator(null);
+              GradientDrawable g=new GradientDrawable();g.setColor(color);g.setCornerRadius(36);x.setBackground(g);if(color!=SOFT)x.setTextColor(-1);x.setOnClickListener(c);return x;}
+            Button add(LinearLayout l,String s,int color,View.OnClickListener c){Button x=button(s,color,c);LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.topMargin=20;l.addView(x,p);return x;}
+            void item(String s,View.OnClickListener c){add(menu,s,SOFT,v->{menu(false);c.onClick(v);});}
+            void menu(boolean on){int v=on?View.VISIBLE:View.GONE;menu.setVisibility(v);shade.setVisibility(v);}
+            public void onBackPressed(){if(menu.getVisibility()==View.VISIBLE)menu(false);else super.onBackPressed();}
+            static void see(View v,boolean on){v.setVisibility(on?View.VISIBLE:View.GONE);}
+            void refresh(){
+              boolean busy=Job.busy,r=Job.recording;String s=Job.status;
+              status.setText(s);if(!live.hasSelection())live.setText(Job.live.isEmpty()?(busy?"":"سجّل محاضرة أو اختار ملف.\nالنتايج هتلاقيها في ☰ ثم ملفاتي."):Job.live);
+              see(rec,!busy);see(liveRec,!busy);see(file,!busy);see(stop,r);see(pause,r);see(cancel,busy&&!r);
+              pause.setText(Job.paused?"استكمال التسجيل":"إيقاف مؤقت");see(copy,!Job.full.isEmpty());
+              String[] left=getFilesDir().list((d,n)->n.endsWith(".pcm"));see(resume,!busy&&left!=null&&left.length>0);
+              java.util.regex.Matcher m=java.util.regex.Pattern.compile("(\\d+)%").matcher(s);boolean has=busy&&!r&&m.find();see(bar,has);if(has)bar.setProgress(Integer.parseInt(m.group(1)));}
+            void dictionary(){EditText e=new EditText(this);e.setHint("بايوبسي=biopsy");e.setText(Dict.read(this));
+              new AlertDialog.Builder(this).setTitle("كل سطر: الغلط=الصح").setView(e).setPositiveButton("حفظ",(d,w)->Dict.write(this,e.getText().toString())).setNegativeButton("إلغاء",null).show();}
+            void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
+            void copy(String s){((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("t",s));toast("اتنسخ");}
+            void go(String a){
               if(Job.busy)return;
-              Job.live="";
-              int bat=((BatteryManager)getSystemService(BATTERY_SERVICE)).getIntProperty(4);
-              if(bat<30)Toast.makeText(this,"البطارية "+bat+"%، وصّل الشاحن",1).show();
-              if((a.equals("rec")||a.equals("live"))&&checkSelfPermission("android.permission.RECORD_AUDIO")!=0)return;
-              startForegroundService(new Intent(this,Job.class).setAction(a).setData(u));}
-            protected void onActivityResult(int q,int r,Intent d){if(r!=RESULT_OK||d==null)return;
-              if(Job.busy)return;List<android.net.Uri> u=new ArrayList<>();
+              if(!a.equals("file")&&!a.equals("resume")){
+                if(checkSelfPermission("android.permission.RECORD_AUDIO")!=0){toast("اسمح بالمايك من إعدادات التطبيق");return;}
+                int bat=((BatteryManager)getSystemService(BATTERY_SERVICE)).getIntProperty(4);if(bat<30)toast("البطارية "+bat+"%، وصّل الشاحن");}
+              Job.live="";Job.full="";startForegroundService(new Intent(this,Job.class).setAction(a));}
+            protected void onActivityResult(int q,int r,Intent d){
+              if(r!=RESULT_OK||d==null||Job.busy)return;List<android.net.Uri> u=new ArrayList<>();
               if(d.getClipData()!=null)for(int i=0;i<d.getClipData().getItemCount();i++)u.add(d.getClipData().getItemAt(i).getUri());else u.add(d.getData());
-              Job.pending=u;go("file",null);}
+              Job.pending=u;go("file");}
             protected void onResume(){super.onResume();tick.run();}
             protected void onPause(){super.onPause();h.removeCallbacks(tick);}
           }
@@ -97,6 +127,7 @@ jobs:
             LinearLayout l; TextView state; final String[] files={"ar.tzf","en.tzf","med.txt"},names={"النموذج العربي","النموذج الإنجليزي","قايمة المصطلحات"};
             protected void onCreate(Bundle b){super.onCreate(b);
               l=new LinearLayout(this);l.setOrientation(1);l.setPadding(40,100,40,60);
+              choice("الزرار العايم","float",0,"ظاهر","مخفي");
               choice("سرعة التفريغ","speed",1,"هادي (سخونة أقل)","متوازن (مناسب لأغلب الناس)","أسرع (بيسخّن أكتر)");
               choice("تصحيح الكلام اللايف","live",0,"موفّر للبطارية","تصحيح أسرع (بطارية أكتر)");
               choice("المصطلحات الإنجليزي","mix",0,"اكتبها بالإنجليزي","عربي بس (أسرع)");
@@ -184,19 +215,34 @@ jobs:
             final java.util.concurrent.ExecutorService ex=java.util.concurrent.Executors.newSingleThreadExecutor();
             public void onAccessibilityEvent(AccessibilityEvent e){} public void onInterrupt(){}
             protected void onServiceConnected(){
-              b=new Button(this);b.setText("🎙");b.setTextSize(24);
-              WindowManager w=(WindowManager)getSystemService(WINDOW_SERVICE);
-              WindowManager.LayoutParams p=new WindowManager.LayoutParams(170,170,2032,8,-3);p.gravity=Gravity.END|Gravity.TOP;p.y=600;
-              b.setOnTouchListener(new View.OnTouchListener(){float y;int start;boolean moved;
+              b=new Button(this);b.setText("🎙");b.setTextSize(22);b.setPadding(0,0,0,0);b.setStateListAnimator(null);
+              android.graphics.drawable.GradientDrawable g=new android.graphics.drawable.GradientDrawable();g.setShape(1);g.setColor(0xFF0B7A75);g.setStroke(4,-1);b.setBackground(g);
+              w=(WindowManager)getSystemService(WINDOW_SERVICE);
+              p=new WindowManager.LayoutParams(140,140,2032,8|512,-3);p.gravity=Gravity.END|Gravity.TOP;p.y=600;
+              b.setOnTouchListener(new View.OnTouchListener(){float x0,y0;int px,py;boolean moved,asleep;long down;
                 public boolean onTouch(View v,MotionEvent e){
-                  if(e.getAction()==0){y=e.getRawY();start=p.y;moved=false;}
-                  else if(e.getAction()==2&&Math.abs(e.getRawY()-y)>20){moved=true;p.y=start+(int)(e.getRawY()-y);w.updateViewLayout(b,p);}
-                  else if(e.getAction()==1&&!moved)tap();
+                  if(e.getAction()==0){asleep=b.getAlpha()<0.5f;wake();x0=e.getRawX();y0=e.getRawY();px=p.x;py=p.y;moved=false;down=e.getEventTime();}
+                  else if(e.getAction()==2){float dx=e.getRawX()-x0,dy=e.getRawY()-y0;
+                    if(moved||Math.hypot(dx,dy)>25){moved=true;p.x=px-(int)dx;p.y=py+(int)dy;w.updateViewLayout(b,p);}}
+                  else if(e.getAction()==1||e.getAction()==3){
+                    if(moved){p.x=0;w.updateViewLayout(b,p);}
+                    else if(e.getAction()==1&&e.getEventTime()-down>800&&!rec){prefs.edit().putInt("float",1).apply();Toast.makeText(Float.this,"الزرار اختفى. رجّعه من الإعدادات",1).show();}
+                    else if(e.getAction()==1&&!asleep)tap();
+                    sleepLater();}
                   return true;}});
-              w.addView(b,p);}
+              w.addView(b,p);
+              prefs=getSharedPreferences("s",0);prefs.registerOnSharedPreferenceChangeListener(watch);show();}
+            WindowManager w; WindowManager.LayoutParams p; SharedPreferences prefs;
+            final SharedPreferences.OnSharedPreferenceChangeListener watch=(s,k)->{if("float".equals(k))show();};
+            final Runnable sleep=()->{if(rec||working){sleepLater();return;}b.setAlpha(0.2f);p.x=-70;w.updateViewLayout(b,p);};
+            void show(){boolean on=prefs.getInt("float",0)==0;b.setVisibility(on?View.VISIBLE:View.GONE);if(on){wake();sleepLater();}}
+            void wake(){ui.removeCallbacks(sleep);b.setAlpha(1f);if(p.x<0){p.x=0;w.updateViewLayout(b,p);}}
+            void sleepLater(){ui.removeCallbacks(sleep);ui.postDelayed(sleep,3000);}
+            public void onDestroy(){ui.removeCallbacks(sleep);if(prefs!=null)prefs.unregisterOnSharedPreferenceChangeListener(watch);if(b!=null&&b.isAttachedToWindow())w.removeView(b);super.onDestroy();}
             void tap(){
               if(rec){rec=false;return;}
-              if(working||Job.busy)return;
+              if(working)return;
+              if(Job.busy){Toast.makeText(this,"استنى التطبيق يخلص الأول",0).show();return;}
               if(checkSelfPermission("android.permission.RECORD_AUDIO")!=0){Toast.makeText(this,"افتح التطبيق واسمح بالمايك",1).show();return;}
               working=rec=true;b.setText("⏹");
               ex.execute(()->{String out="";
@@ -212,18 +258,27 @@ jobs:
                 }catch(Exception e){String m=e.getMessage();ui.post(()->Toast.makeText(this,"خطأ: "+m,1).show());}
                 final String t=out;ui.post(()->{rec=working=false;b.setText("🎙");if(!t.isEmpty())insert(t);});});}
             void insert(String t){
+              ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("t",t+" "));
               AccessibilityNodeInfo n=findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-              if(n!=null&&n.isEditable()&&!n.isPassword()){
-                String old=n.isShowingHintText()||n.getText()==null?"":n.getText().toString();
-                int from=n.getTextSelectionStart(),to=n.getTextSelectionEnd();if(from<0||to<from||to>old.length())from=to=old.length();
-                Bundle a=new Bundle();a.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,old.substring(0,from)+t+old.substring(to));
-                if(n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,a))return;}
-              ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("t",t));
+              if(n!=null&&n.isEditable()&&!n.isPassword()&&n.performAction(AccessibilityNodeInfo.ACTION_PASTE))return;
               Toast.makeText(this,"اتنسخ، الصقه بإيدك",1).show();}
             byte[] asset(String n)throws IOException{File f=new File(getFilesDir(),n);try(InputStream in=f.exists()?new FileInputStream(f):getAssets().open(n)){ByteArrayOutputStream o=new ByteArrayOutputStream();byte[] buf=new byte[65536];for(int k;(k=in.read(buf))>0;)o.write(buf,0,k);return o.toByteArray();}}
           }
           EOF
-          mkdir -p app/res/xml
+          mkdir -p app/res/xml app/res/drawable
+          cat > app/res/drawable/icon.xml <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@drawable/icon_bg"/><foreground android:drawable="@drawable/icon_fg"/></adaptive-icon>
+          EOF
+          cat > app/res/drawable/icon_bg.xml <<'EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"><gradient android:angle="315" android:startColor="#12A39A" android:endColor="#07524F"/></shape>
+          EOF
+          cat > app/res/drawable/icon_fg.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#FFFFFF" android:pathData="M54,28a11,11 0,0 1,11 11v14a11,11 0,0 1,-22 0v-14a11,11 0,0 1,11 -11z"/>
+            <path android:strokeColor="#FFFFFF" android:strokeWidth="4.5" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M36,52a18,18 0,0 0,36 0M54,70v9M44,79h20"/>
+            <path android:fillColor="#E5484D" android:pathData="M51.5,39h5v4.5h4.5v5h-4.5v4.5h-5v-4.5h-4.5v-5h4.5z"/>
+          </vector>
+          EOF
           cat > app/res/xml/a11y.xml <<'EOF'
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android" android:accessibilityEventTypes="typeViewFocused" android:accessibilityFeedbackType="feedbackGeneric" android:canRetrieveWindowContent="true"/>
           EOF
@@ -403,8 +458,8 @@ jobs:
           <uses-permission android:name="android.permission.RECORD_AUDIO"/><uses-permission android:name="android.permission.WAKE_LOCK"/>
           <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
           <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
-          <application android:label="تفريغ طبي" android:extractNativeLibs="true" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
-          <activity android:name=".Main" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+          <application android:icon="@drawable/icon" android:label="تفريغ طبي" android:extractNativeLibs="true" android:theme="@android:style/Theme.DeviceDefault.DayNight">
+          <activity android:name=".Main" android:exported="true" android:theme="@android:style/Theme.DeviceDefault.NoActionBar"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
           <activity android:name=".Settings"/><activity android:name=".Files"/>
           <service android:name=".Float" android:label="الزرار العايم" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
           <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
@@ -439,4 +494,7 @@ jobs:
           $BT/zipalign -f 4 u2.apk a2.apk
           $BT/apksigner sign --ks key.jks --ks-pass pass:android --out tafreegh-lite.apk a2.apk
       - uses: actions/upload-artifact@v4
-        with: { name: apks, path: "tafreegh-*.apk" }
+        with: { name: tafreegh-lite, path: tafreegh-lite.apk }
+      - uses: actions/upload-artifact@v4
+        with: { name: tafreegh-full, path: tafreegh-full.apk }
+ 
